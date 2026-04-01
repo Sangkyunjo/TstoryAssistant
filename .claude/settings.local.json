@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python C:/Users/trill/.claude/hooks/project-docs-loader.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
