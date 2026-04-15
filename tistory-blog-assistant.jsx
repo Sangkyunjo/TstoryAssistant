@@ -61,6 +61,22 @@ function saveCategories(categories) {
 
 // ─── LLM Provider Configs ───
 const LLM_PROVIDERS = {
+  claudeLocal: {
+    label: "Claude MAX (Local)",
+    needsApiKey: false,
+    buildRequest: (_apiKey, prompt) => ({
+      url: "/api/review",
+      options: {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt }),
+      },
+    }),
+    parseResponse: (data) => {
+      if (data.error) throw new Error(data.error);
+      return data.text || "";
+    },
+  },
   openai: {
     label: "OpenAI (GPT-4o)",
     buildRequest: (apiKey, prompt) => ({
@@ -106,6 +122,31 @@ const LLM_PROVIDERS = {
       return (data.content || []).map(c => c.text || "").join("\n");
     },
   },
+  minimax: {
+    label: "MiniMax (MiniMax-Text-01)",
+    buildRequest: (apiKey, prompt) => ({
+      url: "https://api.minimax.chat/v1/text/chatcompletion_v2",
+      options: {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: "MiniMax-Text-01",
+          max_tokens: 1000,
+          messages: [{ role: "user", content: prompt }],
+        }),
+      },
+    }),
+    parseResponse: (data) => {
+      if (data.base_resp && data.base_resp.status_code !== 0) {
+        throw new Error(data.base_resp.status_msg || "MiniMax API 오류");
+      }
+      if (data.error) throw new Error(data.error.message || "MiniMax API 오류");
+      return data.choices?.[0]?.message?.content || "";
+    },
+  },
   gemini: {
     label: "Gemini (2.0 Flash)",
     buildRequest: (apiKey, prompt) => ({
@@ -128,10 +169,75 @@ const LLM_PROVIDERS = {
 
 const LLM_SETTINGS_KEY = "tistory-blog-llm-settings";
 
+// ─── Shared LLM Settings Hook ───
+function useLLMSettings() {
+  const [llmProvider, setLlmProvider] = useState(() => {
+    try { return JSON.parse(localStorage.getItem(LLM_SETTINGS_KEY))?.provider || "claudeLocal"; }
+    catch { return "claudeLocal"; }
+  });
+  const [apiKey, setApiKey] = useState(() => {
+    try { return JSON.parse(localStorage.getItem(LLM_SETTINGS_KEY))?.apiKey || ""; }
+    catch { return ""; }
+  });
+
+  useEffect(() => {
+    localStorage.setItem(LLM_SETTINGS_KEY, JSON.stringify({ provider: llmProvider, apiKey }));
+  }, [llmProvider, apiKey]);
+
+  return { llmProvider, setLlmProvider, apiKey, setApiKey };
+}
+
+// ─── LLM Settings UI (reusable) ───
+function LLMSettingsPanel({ llmProvider, setLlmProvider, apiKey, setApiKey }) {
+  return (
+    <div style={{
+      marginBottom: "12px", padding: "14px", background: "#fff", borderRadius: "8px",
+      border: "1px solid #e8eaf6", display: "flex", flexDirection: "column", gap: "10px"
+    }}>
+      <label style={labelStyle}>
+        <span style={{ fontSize: "12px", fontWeight: 600, color: "#555" }}>LLM 제공자</span>
+        <select
+          style={inputStyle}
+          value={llmProvider}
+          onChange={e => setLlmProvider(e.target.value)}
+        >
+          {Object.entries(LLM_PROVIDERS).map(([key, cfg]) => (
+            <option key={key} value={key}>{cfg.label}</option>
+          ))}
+        </select>
+      </label>
+      {LLM_PROVIDERS[llmProvider].needsApiKey !== false && (
+        <>
+          <label style={labelStyle}>
+            <span style={{ fontSize: "12px", fontWeight: 600, color: "#555" }}>API Key</span>
+            <input
+              style={inputStyle}
+              type="password"
+              placeholder={`${LLM_PROVIDERS[llmProvider].label} API 키를 입력하세요`}
+              value={apiKey}
+              onChange={e => setApiKey(e.target.value)}
+            />
+          </label>
+          <p style={{ fontSize: "11px", color: "#999", margin: 0 }}>
+            API 키는 브라우저 localStorage에만 저장됩니다. 서버로 전송되지 않습니다.
+          </p>
+        </>
+      )}
+      {LLM_PROVIDERS[llmProvider].needsApiKey === false && (
+        <p style={{ fontSize: "12px", color: "#4caf50", margin: 0 }}>
+          Claude MAX 구독 토큰을 사용합니다. API 키가 필요하지 않습니다.
+        </p>
+      )}
+    </div>
+  );
+}
+
 const BLOCK_TYPES = [
   { type: "text", label: "본문 텍스트", icon: "¶" },
+  { type: "heading1", label: "제목 1 (H1)", icon: "H1" },
   { type: "heading2", label: "제목 2 (H2)", icon: "H2" },
   { type: "heading3", label: "제목 3 (H3)", icon: "H3" },
+  { type: "link", label: "링크", icon: "🔗" },
   { type: "code", label: "코드 블록", icon: "</>" },
   { type: "figure", label: "Figure (이미지)", icon: "🖼" },
   { type: "table", label: "Table", icon: "⊞" },
@@ -143,8 +249,10 @@ const BLOCK_TYPES = [
 const DEFAULT_BLOCK = (type) => {
   switch (type) {
     case "text": return { type, content: "" };
+    case "heading1": return { type, content: "" };
     case "heading2": return { type, content: "" };
     case "heading3": return { type, content: "" };
+    case "link": return { type, url: "", text: "", description: "" };
     case "code": return { type, content: "", language: "python" };
     case "figure": return { type, src: "", caption: "", alt: "" };
     case "table": return { type, headers: ["열1", "열2"], rows: [["", ""]], caption: "" };
@@ -177,6 +285,117 @@ function processInlineMarkup(text) {
   return result;
 }
 
+// ─── Markdown → Blocks Parser (for AI-generated content) ───
+function parseMarkdownToBlocks(markdown) {
+  const blocks = [];
+  const lines = markdown.split("\n");
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // Code block
+    if (line.startsWith("```")) {
+      const lang = line.slice(3).trim() || "python";
+      const codeLines = [];
+      i++;
+      while (i < lines.length && !lines[i].startsWith("```")) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      blocks.push({ type: "code", content: codeLines.join("\n"), language: lang });
+      i++; // skip closing ```
+      continue;
+    }
+
+    // Math block
+    if (line.startsWith("$$")) {
+      const mathLines = [];
+      i++;
+      while (i < lines.length && !lines[i].startsWith("$$")) {
+        mathLines.push(lines[i]);
+        i++;
+      }
+      blocks.push({ type: "math", latex: mathLines.join("\n"), display: "block" });
+      i++;
+      continue;
+    }
+
+    // H1
+    if (/^# [^#]/.test(line)) {
+      blocks.push({ type: "heading1", content: line.slice(2).trim() });
+      i++;
+      continue;
+    }
+
+    // H2
+    if (line.startsWith("## ")) {
+      blocks.push({ type: "heading2", content: line.slice(3).trim() });
+      i++;
+      continue;
+    }
+
+    // H3
+    if (line.startsWith("### ")) {
+      blocks.push({ type: "heading3", content: line.slice(4).trim() });
+      i++;
+      continue;
+    }
+
+    // Callout (blockquote with emoji or keyword)
+    if (line.startsWith("> ")) {
+      const calloutLines = [line.slice(2)];
+      while (i + 1 < lines.length && lines[i + 1].startsWith("> ")) {
+        i++;
+        calloutLines.push(lines[i].slice(2));
+      }
+      const joined = calloutLines.join("\n").trim();
+      let variant = "info";
+      if (/^(💡|tip|팁)/i.test(joined)) variant = "tip";
+      else if (/^(⚠️|warning|주의|경고)/i.test(joined)) variant = "warning";
+      else if (/^(🚨|danger|위험)/i.test(joined)) variant = "danger";
+      else if (/^(ℹ️|info|정보|참고)/i.test(joined)) variant = "info";
+      const content = joined.replace(/^[💡⚠️ℹ️🚨]\s*/, "").replace(/^\*\*(Tip|Warning|Info|Danger|팁|주의|경고|정보|참고)\*\*:?\s*/i, "");
+      blocks.push({ type: "callout", content, variant });
+      i++;
+      continue;
+    }
+
+    // Table (| header | header |)
+    if (line.includes("|") && line.trim().startsWith("|")) {
+      const headers = line.split("|").filter(c => c.trim()).map(c => c.trim());
+      i++;
+      if (i < lines.length && /^[\s|:-]+$/.test(lines[i])) i++; // skip separator
+      const rows = [];
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim().startsWith("|")) {
+        rows.push(lines[i].split("|").filter(c => c.trim()).map(c => c.trim()));
+        i++;
+      }
+      blocks.push({ type: "table", headers, rows: rows.length ? rows : [headers.map(() => "")], caption: "" });
+      continue;
+    }
+
+    // Empty line
+    if (!line.trim()) { i++; continue; }
+
+    // Regular text — collect consecutive paragraph lines
+    const textLines = [line];
+    while (
+      i + 1 < lines.length && lines[i + 1].trim() &&
+      !lines[i + 1].startsWith("#") && !lines[i + 1].startsWith("```") &&
+      !lines[i + 1].startsWith("> ") && !lines[i + 1].startsWith("$$") &&
+      !(lines[i + 1].includes("|") && lines[i + 1].trim().startsWith("|"))
+    ) {
+      i++;
+      textLines.push(lines[i]);
+    }
+    blocks.push({ type: "text", content: textLines.join("\n") });
+    i++;
+  }
+
+  return blocks;
+}
+
 // ─── HTML Generator ───
 function generateHTML(meta, blocks) {
   let figureCount = 0;
@@ -185,6 +404,7 @@ function generateHTML(meta, blocks) {
   const styles = `<style>
 /* ── Base Typography ── */
 .post-content { font-family: 'Pretendard', -apple-system, BlinkMacSystemFont, sans-serif; line-height: 1.8; color: #333; max-width: 760px; margin: 0 auto; }
+.post-content h1 { font-size: 1.8em; font-weight: 800; color: #1a1a2e; margin: 2.5em 0 1em; padding-bottom: 0.4em; border-bottom: 3px solid #1a1a2e; }
 .post-content h2 { font-size: 1.5em; font-weight: 700; color: #1a1a2e; margin: 2.2em 0 0.8em; padding-bottom: 0.3em; border-bottom: 2px solid #3a86ff; }
 .post-content h3 { font-size: 1.25em; font-weight: 600; color: #2d3748; margin: 1.8em 0 0.6em; padding-left: 0.6em; border-left: 3px solid #3a86ff; }
 .post-content p { margin: 0.8em 0; font-size: 1em; }
@@ -225,16 +445,29 @@ function generateHTML(meta, blocks) {
 .post-nav { margin-top: 3em; padding-top: 1.5em; border-top: 1px solid #e0e0e0; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5em; font-size: 0.95em; }
 .post-nav a { color: #3a86ff; text-decoration: none; }
 .post-nav a:hover { text-decoration: underline; }
+.post-content .link-card { display: block; margin: 1em 0; padding: 0.8em 1.2em; border: 1px solid #dde1e8; border-left: 4px solid #3a86ff; border-radius: 6px; text-decoration: none; color: inherit; transition: background 0.15s; }
+.post-content .link-card:hover { background: #f0f4ff; }
+.post-content .link-card .link-text { font-weight: 600; color: #3a86ff; font-size: 1em; }
+.post-content .link-card .link-desc { font-size: 0.88em; color: #666; margin-top: 0.3em; }
 .post-toc-link { display: block; text-align: center; margin-top: 1.5em; font-size: 0.95em; }
 .post-toc-link a { color: #3a86ff; text-decoration: none; }
 </style>`;
 
   const blockHTML = blocks.map((block) => {
     switch (block.type) {
+      case "heading1":
+        return `<h1>${processInlineMarkup(block.content)}</h1>`;
       case "heading2":
         return `<h2>${processInlineMarkup(block.content)}</h2>`;
       case "heading3":
         return `<h3>${processInlineMarkup(block.content)}</h3>`;
+      case "link": {
+        const rawUrl = block.url || "#";
+        const href = /^https?:\/\//i.test(rawUrl) ? rawUrl : (rawUrl === "#" ? "#" : "https://" + rawUrl);
+        const label = block.text || block.url || "링크";
+        const desc = block.description ? `<div class="link-desc">${processInlineMarkup(block.description)}</div>` : "";
+        return `<a class="link-card" href="${href}" target="_blank" rel="noopener noreferrer"><div class="link-text">${processInlineMarkup(label)}</div>${desc}</a>`;
+      }
       case "text":
         return block.content.split("\n").filter(l => l.trim()).map(line =>
           `<p>${processInlineMarkup(line)}</p>`
@@ -511,10 +744,25 @@ function BlockEditor({ block, index, onChange, onRemove, onMoveUp, onMoveDown, o
 
   const renderEditor = () => {
     switch (block.type) {
+      case "heading1":
       case "heading2":
       case "heading3":
         return (
-          <input style={inputStyle} placeholder={`${block.type === "heading2" ? "H2" : "H3"} 제목 입력...`} value={block.content} onChange={e => update("content", e.target.value)} />
+          <input style={inputStyle} placeholder={`${block.type === "heading1" ? "H1" : block.type === "heading2" ? "H2" : "H3"} 제목 입력...`} value={block.content} onChange={e => update("content", e.target.value)} />
+        );
+      case "link":
+        return (
+          <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+            <input style={inputStyle} placeholder="URL (예: https://trillionver2.tistory.com/entry/...)" value={block.url} onChange={e => update("url", e.target.value)} />
+            <input style={inputStyle} placeholder="링크 텍스트 (예: Pandas explode 사용법)" value={block.text} onChange={e => update("text", e.target.value)} />
+            <input style={inputStyle} placeholder="설명 (선택사항)" value={block.description} onChange={e => update("description", e.target.value)} />
+            {block.url && (
+              <div style={{ fontSize: "12px", color: "#3a86ff" }}>
+                미리보기: <a href={block.url} target="_blank" rel="noopener noreferrer" style={{ color: "#3a86ff" }}>{block.text || block.url}</a>
+                {block.description && <span style={{ color: "#666", marginLeft: "8px" }}>— {block.description}</span>}
+              </div>
+            )}
+          </div>
         );
       case "text":
         return (
@@ -673,29 +921,15 @@ function TableEditor({ block, update }) {
   );
 }
 
-function AIReviewPanel({ blocks, meta }) {
+function AIReviewPanel({ blocks, meta, llmProvider, setLlmProvider, apiKey, setApiKey }) {
   const [review, setReview] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [showSettings, setShowSettings] = useState(false);
 
-  // Load persisted LLM settings
-  const [llmProvider, setLlmProvider] = useState(() => {
-    try { return JSON.parse(localStorage.getItem(LLM_SETTINGS_KEY))?.provider || "openai"; }
-    catch { return "openai"; }
-  });
-  const [apiKey, setApiKey] = useState(() => {
-    try { return JSON.parse(localStorage.getItem(LLM_SETTINGS_KEY))?.apiKey || ""; }
-    catch { return ""; }
-  });
-
-  // Persist settings on change
-  useEffect(() => {
-    localStorage.setItem(LLM_SETTINGS_KEY, JSON.stringify({ provider: llmProvider, apiKey }));
-  }, [llmProvider, apiKey]);
-
   const runReview = async () => {
-    if (!apiKey.trim()) {
+    const provider = LLM_PROVIDERS[llmProvider];
+    if (provider.needsApiKey !== false && !apiKey.trim()) {
       setError("API 키를 입력해주세요. 아래 설정에서 키를 등록할 수 있습니다.");
       setShowSettings(true);
       return;
@@ -706,21 +940,22 @@ function AIReviewPanel({ blocks, meta }) {
     setReview("");
 
     const contentSummary = blocks.map((b) => {
-      if (b.type === "text" || b.type === "heading2" || b.type === "heading3" || b.type === "callout") return `[${b.type}] ${b.content}`;
+      if (b.type === "text" || b.type === "heading1" || b.type === "heading2" || b.type === "heading3" || b.type === "callout") return `[${b.type}] ${b.content}`;
       if (b.type === "code") return `[code:${b.language}]\n${b.content}`;
       if (b.type === "math") return `[math] ${b.latex}`;
       if (b.type === "kbd") return `[kbd] ${b.keys} — ${b.description}`;
       if (b.type === "figure") return `[figure] ${b.caption}`;
       if (b.type === "table") return `[table] ${b.caption} | Headers: ${b.headers.join(",")}`;
+      if (b.type === "link") return `[link] ${b.text} → ${b.url}`;
       return `[${b.type}]`;
     }).join("\n\n");
 
     const prompt = `당신은 기술 블로그 편집자입니다. 아래 블로그 포스트 내용을 검토하고, 다음 항목에 대해 피드백을 제공해 주세요:
 
-1. **내용 오류**: 코드 오류, 기술적 부정확성, 오타
-2. **보충 필요**: 설명이 부족하거나 독자에게 혼란을 줄 수 있는 부분
-3. **구조 개선**: 제목 계층, 글 흐름, 논리적 순서
-4. **스타일**: 일관성, 가독성 개선점
+1. 내용 오류: 코드 오류, 기술적 부정확성, 오타
+2. 보충 필요: 설명이 부족하거나 독자에게 혼란을 줄 수 있는 부분
+3. 구조 개선: 제목 계층, 글 흐름, 논리적 순서
+4. 스타일: 일관성, 가독성 개선점
 
 제목: ${meta.title}
 카테고리: ${meta.category}
@@ -729,9 +964,12 @@ function AIReviewPanel({ blocks, meta }) {
 ${contentSummary}
 ---
 
-각 항목별로 구체적으로 피드백을 주세요. 문제가 없으면 "검토 완료: 특별한 이슈 없음"이라고 답해주세요. 한국어로 답변해주세요.`;
-
-    const provider = LLM_PROVIDERS[llmProvider];
+## 작성 규칙
+- 반드시 존댓말(합니다체)로 작성해 주세요.
+- **굵은 글씨(bold)**를 남발하지 마세요. 정말 중요한 핵심 키워드에만 사용하고, 한 단락에 1~2개 이하로 제한하세요.
+- 각 항목별로 구체적으로 피드백을 주세요.
+- 문제가 없으면 "검토 완료: 특별한 이슈 없음"이라고 답해주세요.
+- 한국어로 답변해주세요.`;
 
     try {
       const { url, options } = provider.buildRequest(apiKey, prompt);
@@ -778,36 +1016,7 @@ ${contentSummary}
 
       {/* LLM Settings Panel */}
       {showSettings && (
-        <div style={{
-          marginBottom: "12px", padding: "14px", background: "#fff", borderRadius: "8px",
-          border: "1px solid #e8eaf6", display: "flex", flexDirection: "column", gap: "10px"
-        }}>
-          <label style={labelStyle}>
-            <span style={{ fontSize: "12px", fontWeight: 600, color: "#555" }}>LLM 제공자</span>
-            <select
-              style={inputStyle}
-              value={llmProvider}
-              onChange={e => setLlmProvider(e.target.value)}
-            >
-              {Object.entries(LLM_PROVIDERS).map(([key, cfg]) => (
-                <option key={key} value={key}>{cfg.label}</option>
-              ))}
-            </select>
-          </label>
-          <label style={labelStyle}>
-            <span style={{ fontSize: "12px", fontWeight: 600, color: "#555" }}>API Key</span>
-            <input
-              style={inputStyle}
-              type="password"
-              placeholder={`${LLM_PROVIDERS[llmProvider].label} API 키를 입력하세요`}
-              value={apiKey}
-              onChange={e => setApiKey(e.target.value)}
-            />
-          </label>
-          <p style={{ fontSize: "11px", color: "#999", margin: 0 }}>
-            API 키는 브라우저 localStorage에만 저장됩니다. 서버로 전송되지 않습니다.
-          </p>
-        </div>
+        <LLMSettingsPanel llmProvider={llmProvider} setLlmProvider={setLlmProvider} apiKey={apiKey} setApiKey={setApiKey} />
       )}
 
       {error && <div style={{ color: "#e53935", fontSize: "13px", padding: "8px", background: "#fce4ec", borderRadius: "6px", marginBottom: "8px" }}>{error}</div>}
@@ -823,6 +1032,392 @@ ${contentSummary}
   );
 }
 
+
+// ─── AI Content Generation Panel ───
+const MAX_REF_CHARS = 60000; // truncate reference material if too long
+
+function AIGeneratePanel({ onInsertBlocks, llmProvider, setLlmProvider, apiKey, setApiKey }) {
+  const [sources, setSources] = useState([]); // { id, name, type, text, loading?, error? }
+  const [urlInput, setUrlInput] = useState("");
+  const [prompt, setPrompt] = useState("");
+  const [result, setResult] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [previewBlocks, setPreviewBlocks] = useState(null);
+  const [showSettings, setShowSettings] = useState(false);
+  const fileInputRef = useRef(null);
+
+  const MAX_FILE_SIZE = 20 * 1024 * 1024; // 20MB limit
+
+  // ── File upload handler ──
+  const handleFiles = async (fileList) => {
+    for (const file of fileList) {
+      const id = `src_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const ext = file.name.split(".").pop().toLowerCase();
+      const isImage = ["png", "jpg", "jpeg", "gif", "webp", "svg"].includes(ext);
+
+      if (file.size > MAX_FILE_SIZE) {
+        setSources(prev => [...prev, { id, name: file.name, type: ext, text: "", error: "파일 크기가 20MB를 초과합니다." }]);
+        continue;
+      }
+
+      if (isImage) {
+        const base64 = await new Promise((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.readAsDataURL(file);
+        });
+        setSources(prev => [...prev, {
+          id, name: file.name, type: "image",
+          text: `[이미지 파일: ${file.name}]`,
+          base64,
+        }]);
+      } else if (["txt", "md", "csv", "log", "json"].includes(ext)) {
+        try {
+          const text = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = () => reject(reader.error);
+            reader.readAsText(file);
+          });
+          setSources(prev => [...prev, { id, name: file.name, type: "text", text }]);
+        } catch (err) {
+          setSources(prev => [...prev, { id, name: file.name, type: "text", text: "", error: `읽기 실패: ${err.message}` }]);
+        }
+      } else if (["pdf", "docx"].includes(ext)) {
+        // Add with loading state, then update after extraction
+        setSources(prev => [...prev, { id, name: file.name, type: ext, text: "", loading: true }]);
+        try {
+          const base64 = await new Promise((resolve) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result.split(",")[1]);
+            reader.readAsDataURL(file);
+          });
+          const resp = await fetch("/api/extract-file", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ filename: file.name, data: base64 }),
+          });
+          if (!resp.ok && !resp.headers.get("content-type")?.includes("application/json")) {
+            throw new Error(`서버 응답 오류 (${resp.status}). 개발 서버를 재시작해 주세요.`);
+          }
+          const data = await resp.json();
+          if (data.error) {
+            setSources(prev => prev.map(s => s.id === id ? { ...s, loading: false, error: data.error } : s));
+          } else {
+            setSources(prev => prev.map(s => s.id === id ? { ...s, loading: false, text: data.text } : s));
+          }
+        } catch (err) {
+          setSources(prev => prev.map(s => s.id === id ? { ...s, loading: false, error: `추출 실패: ${err.message}` } : s));
+        }
+      } else {
+        try {
+          const text = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = () => reject(reader.error);
+            reader.readAsText(file);
+          });
+          setSources(prev => [...prev, { id, name: file.name, type: "text", text }]);
+        } catch {
+          setSources(prev => [...prev, { id, name: file.name, type: "unknown", text: "", error: "읽을 수 없는 파일 형식" }]);
+        }
+      }
+    }
+  };
+
+  // ── URL fetch handler ──
+  const fetchUrl = async () => {
+    const url = urlInput.trim();
+    if (!url) return;
+    const id = `src_${Date.now()}`;
+    const entry = { id, name: url, type: "url", text: "", loading: true };
+    setSources(prev => [...prev, entry]);
+    setUrlInput("");
+
+    try {
+      const isYoutube = /(?:youtube\.com\/(?:watch\?|shorts\/|live\/|embed\/)|youtu\.be\/)/i.test(url);
+      const endpoint = isYoutube ? "/api/fetch-youtube" : "/api/fetch-url";
+      const resp = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url }),
+      });
+      const ct = resp.headers.get("content-type") || "";
+      if (!ct.includes("application/json")) {
+        throw new Error("로컬 프록시 엔드포인트가 응답하지 않습니다. `npm run dev`로 개발 서버를 실행해 주세요.");
+      }
+      const data = await resp.json();
+      if (data.error) {
+        entry.error = data.error;
+      } else {
+        entry.text = data.text;
+        entry.type = isYoutube ? "youtube" : "url";
+        if (data.title) entry.name = `${data.title}${isYoutube ? " [YouTube]" : ""} (${url})`;
+      }
+    } catch (err) {
+      entry.error = `가져오기 실패: ${err.message}`;
+    }
+    entry.loading = false;
+    setSources(prev => prev.map(s => s.id === id ? { ...entry } : s));
+  };
+
+  const removeSource = (id) => setSources(prev => prev.filter(s => s.id !== id));
+
+  // ── Generate content via LLM ──
+  const generate = async () => {
+    if (!prompt.trim() && sources.length === 0) {
+      setError("프롬프트를 입력하거나 참고자료를 추가해주세요.");
+      return;
+    }
+
+    const provider = LLM_PROVIDERS[llmProvider];
+    if (provider.needsApiKey !== false && !apiKey.trim()) {
+      setError("API 키를 입력해주세요. 아래 LLM 설정에서 키를 등록할 수 있습니다.");
+      setShowSettings(true);
+      return;
+    }
+
+    setLoading(true);
+    setError("");
+    setResult("");
+    setPreviewBlocks(null);
+
+    // Build reference material section
+    let refSection = "";
+    const validSources = sources.filter(s => s.text && !s.error);
+    if (validSources.length > 0) {
+      let totalChars = 0;
+      const parts = [];
+      for (const s of validSources) {
+        const remaining = MAX_REF_CHARS - totalChars;
+        if (remaining <= 0) { parts.push(`\n--- [${s.name}]: (참고자료 길이 초과로 생략됨) ---`); break; }
+        const text = s.text.slice(0, remaining);
+        totalChars += text.length;
+        parts.push(`\n--- [${s.name}] ---\n${text}`);
+      }
+      refSection = parts.join("\n");
+    }
+
+    const fullPrompt = `당신은 한국어 기술 블로그 글 작성을 돕는 AI 어시스턴트입니다.
+아래 제공된 참고자료를 바탕으로, 사용자의 지시에 따라 블로그 포스트 콘텐츠를 작성해주세요.
+${refSection ? `\n## 참고자료\n${refSection}\n` : ""}
+## 사용자 지시사항
+${prompt || "참고자료를 바탕으로 블로그 포스트를 작성해주세요."}
+
+## 출력 형식
+마크다운 형식으로 작성해주세요:
+- # 대제목 (H1 대제목, 필요한 경우)
+- ## 제목 (H2 섹션 제목)
+- ### 소제목 (H3 소제목)
+- 일반 텍스트 단락
+- \`\`\`python 등 코드 블록
+- > 💡 팁/정보 (콜아웃)
+- > ⚠️ 주의사항 (경고 콜아웃)
+- | 열1 | 열2 | 형태의 마크다운 테이블
+
+## 작성 규칙
+- 반드시 존댓말(합니다체)로 작성해 주세요.
+- **굵은 글씨(bold)**를 남발하지 마세요. 정말 중요한 핵심 키워드에만 사용하고, 한 단락에 1~2개 이하로 제한하세요.
+- 한국어로 작성해주세요.`;
+
+    try {
+      // Build request — use higher max_tokens for generation
+      const { url, options } = provider.buildRequest(apiKey, fullPrompt);
+      // Override max_tokens for generation (increase from default 1000)
+      if (options.body) {
+        const bodyObj = JSON.parse(options.body);
+        if (bodyObj.max_tokens) bodyObj.max_tokens = 4096;
+        if (bodyObj.generationConfig?.maxOutputTokens) bodyObj.generationConfig.maxOutputTokens = 4096;
+        options.body = JSON.stringify(bodyObj);
+      }
+
+      const response = await fetch(url, options);
+      const contentType = response.headers.get("content-type") || "";
+      if (!contentType.includes("application/json")) {
+        const isLocalProxy = url.startsWith("/api/");
+        throw new Error(
+          isLocalProxy
+            ? "로컬 프록시 엔드포인트가 응답하지 않습니다. `npm run dev`로 Vite 개발 서버를 실행한 뒤 표시되는 주소(예: http://localhost:5173)로 접속해 주세요. index.html을 직접 열면 /api/* 미들웨어가 동작하지 않습니다."
+            : `예상치 못한 응답 형식 (${contentType || "unknown"}, status ${response.status}).`
+        );
+      }
+      const data = await response.json();
+      const text = provider.parseResponse(data);
+      if (text) {
+        setResult(text);
+        setPreviewBlocks(parseMarkdownToBlocks(text));
+      } else {
+        setError("API로부터 빈 응답을 받았습니다.");
+      }
+    } catch (err) {
+      setError(`요청 실패: ${err.message}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleInsert = () => {
+    if (previewBlocks && previewBlocks.length > 0) {
+      onInsertBlocks(previewBlocks);
+      setResult("");
+      setPreviewBlocks(null);
+    }
+  };
+
+  return (
+    <div style={{ background: "#f0f7ff", border: "1px solid #b3d4fc", borderRadius: "10px", padding: "20px" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "16px" }}>
+        <h3 style={{ margin: 0, fontSize: "15px", color: "#1a1a2e", display: "flex", alignItems: "center", gap: "8px" }}>
+          AI 콘텐츠 생성
+          <span style={{ fontSize: "11px", fontWeight: 400, color: "#888" }}>
+            ({LLM_PROVIDERS[llmProvider]?.label || "Claude MAX"})
+          </span>
+        </h3>
+        <button onClick={() => setShowSettings(s => !s)} style={{
+          background: "none", border: "1px solid #b3d4fc", borderRadius: "8px", padding: "8px 12px",
+          cursor: "pointer", fontSize: "12px", color: "#555"
+        }}>
+          {showSettings ? "설정 닫기" : "LLM 설정"}
+        </button>
+      </div>
+
+      {/* LLM Settings (inline) */}
+      {showSettings && (
+        <LLMSettingsPanel llmProvider={llmProvider} setLlmProvider={setLlmProvider} apiKey={apiKey} setApiKey={setApiKey} />
+      )}
+
+      {/* Reference Materials */}
+      <div style={{ marginBottom: "14px" }}>
+        <div style={{ fontSize: "12px", fontWeight: 600, color: "#555", marginBottom: "8px" }}>참고자료 추가</div>
+
+        {/* File upload */}
+        <div style={{ display: "flex", gap: "8px", marginBottom: "8px", flexWrap: "wrap" }}>
+          <button onClick={() => fileInputRef.current?.click()} style={{
+            ...addBtnSmallStyle, display: "flex", alignItems: "center", gap: "4px"
+          }}>
+            📎 파일 업로드
+          </button>
+          <input ref={fileInputRef} type="file" multiple accept=".pdf,.docx,.txt,.md,.json,.csv,.log,.png,.jpg,.jpeg,.gif,.webp,.svg" onChange={e => { handleFiles(e.target.files); e.target.value = ""; }} style={{ display: "none" }} />
+          <span style={{ fontSize: "11px", color: "#999", alignSelf: "center" }}>PDF, Word, JSON, TXT, MD, CSV, 이미지</span>
+        </div>
+
+        {/* URL input */}
+        <div style={{ display: "flex", gap: "8px", marginBottom: "8px" }}>
+          <input
+            style={{ ...inputStyle, flex: 1, fontSize: "13px" }}
+            placeholder="웹 페이지 URL (예: https://docs.python.org/3/...)"
+            value={urlInput}
+            onChange={e => setUrlInput(e.target.value)}
+            onKeyDown={e => e.key === "Enter" && fetchUrl()}
+          />
+          <button onClick={fetchUrl} disabled={!urlInput.trim()} style={{
+            ...addBtnSmallStyle, opacity: urlInput.trim() ? 1 : 0.4, whiteSpace: "nowrap"
+          }}>
+            가져오기
+          </button>
+        </div>
+
+        {/* Source list */}
+        {sources.length > 0 && (
+          <div style={{ display: "flex", flexDirection: "column", gap: "6px", maxHeight: "200px", overflowY: "auto" }}>
+            {sources.map(s => (
+              <div key={s.id} style={{
+                display: "flex", alignItems: "center", gap: "8px", padding: "8px 10px",
+                background: s.error ? "#fff5f5" : "#fff", borderRadius: "6px",
+                border: `1px solid ${s.error ? "#ffcdd2" : "#e0e0e0"}`, fontSize: "13px"
+              }}>
+                <span style={{ fontSize: "14px" }}>
+                  {s.type === "url" ? "🌐" : s.type === "image" ? "🖼" : s.type === "pdf" ? "📄" : s.type === "docx" ? "📝" : "📃"}
+                </span>
+                <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "#333" }}>
+                  {s.name}
+                </span>
+                {s.loading && <span style={{ fontSize: "11px", color: "#3a86ff" }}>추출 중...</span>}
+                {s.error && <span style={{ fontSize: "11px", color: "#e53935" }}>{s.error}</span>}
+                {!s.loading && !s.error && s.text && (
+                  <span style={{ fontSize: "11px", color: "#4caf50" }}>
+                    {s.text.length > 1000 ? `${(s.text.length / 1000).toFixed(1)}K자` : `${s.text.length}자`}
+                  </span>
+                )}
+                <button onClick={() => removeSource(s.id)} style={{ ...smallBtnStyle, color: "#e53935", width: "22px", height: "22px", fontSize: "11px" }}>✕</button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Prompt */}
+      <div style={{ marginBottom: "14px" }}>
+        <div style={{ fontSize: "12px", fontWeight: 600, color: "#555", marginBottom: "6px" }}>작성 지시사항</div>
+        <textarea
+          style={{ ...textareaStyle, minHeight: "80px", fontSize: "13px" }}
+          placeholder="예: 위 참고자료를 바탕으로 Python pandas의 explode 메서드 사용법을 정리해줘. 코드 예제와 함께 설명해줘."
+          value={prompt}
+          onChange={e => setPrompt(e.target.value)}
+        />
+      </div>
+
+      {/* Generate button */}
+      <div style={{ display: "flex", gap: "8px", marginBottom: "14px" }}>
+        <button onClick={generate} disabled={loading} style={{
+          background: loading ? "#ccc" : "linear-gradient(135deg, #0077b6, #00b4d8)",
+          color: "#fff", border: "none", borderRadius: "8px", padding: "10px 24px",
+          cursor: loading ? "not-allowed" : "pointer", fontWeight: 600, fontSize: "13px", transition: "all 0.2s"
+        }}>
+          {loading ? "생성 중..." : "AI 콘텐츠 생성"}
+        </button>
+        {sources.length > 0 && (
+          <span style={{ fontSize: "11px", color: "#888", alignSelf: "center" }}>
+            참고자료 {sources.filter(s => s.text && !s.error).length}개 첨부됨
+          </span>
+        )}
+      </div>
+
+      {/* Error */}
+      {error && (
+        <div style={{ color: "#e53935", fontSize: "13px", padding: "8px", background: "#fce4ec", borderRadius: "6px", marginBottom: "10px" }}>
+          {error}
+        </div>
+      )}
+
+      {/* Result */}
+      {result && (
+        <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <span style={{ fontSize: "13px", fontWeight: 600, color: "#555" }}>생성된 콘텐츠</span>
+            <div style={{ display: "flex", gap: "8px" }}>
+              <button onClick={() => { navigator.clipboard.writeText(result); }} style={addBtnSmallStyle}>
+                마크다운 복사
+              </button>
+              <button onClick={handleInsert} style={{
+                background: "linear-gradient(135deg, #3a86ff, #7b2ff7)", color: "#fff",
+                border: "none", borderRadius: "6px", padding: "6px 16px",
+                cursor: "pointer", fontWeight: 600, fontSize: "12px"
+              }}>
+                블록으로 삽입 ({previewBlocks?.length || 0}개 블록)
+              </button>
+            </div>
+          </div>
+          <div style={{
+            fontSize: "13px", lineHeight: "1.7", whiteSpace: "pre-wrap", color: "#333",
+            maxHeight: "400px", overflowY: "auto", padding: "14px", background: "#fff",
+            borderRadius: "8px", border: "1px solid #e0e0e0"
+          }}>
+            {result}
+          </div>
+        </div>
+      )}
+
+      {!result && !error && !loading && (
+        <p style={{ fontSize: "12px", color: "#999", margin: 0 }}>
+          참고자료(PDF, Word, 웹페이지, JSON 등)를 업로드하고 지시사항을 입력한 뒤 "AI 콘텐츠 생성"을 클릭하세요.
+          생성된 콘텐츠는 블록으로 변환하여 편집기에 삽입할 수 있습니다.
+        </p>
+      )}
+    </div>
+  );
+}
 
 // ─── Template Storage ───
 const TEMPLATE_STORAGE_KEY = "tistory-blog-templates";
@@ -918,6 +1513,9 @@ export default function TistoryBlogAssistant() {
     saveCategories(next);
   };
 
+  // ── Shared LLM settings (used by both AI Review and AI Generate) ──
+  const { llmProvider, setLlmProvider, apiKey, setApiKey } = useLLMSettings();
+
   // ── Undo/Redo block history ──
   const { current: blocks, push: pushBlocks, undo, redo, canUndo, canRedo } = useHistory([]);
   const setBlocks = pushBlocks;
@@ -930,6 +1528,7 @@ export default function TistoryBlogAssistant() {
   const [showAddMenu, setShowAddMenu] = useState(false);
   const [copied, setCopied] = useState(false);
   const [showPreviewPane, setShowPreviewPane] = useState(true);
+  const [showAIGenerate, setShowAIGenerate] = useState(false);
   const htmlOutputRef = useRef(null);
   const blocksEndRef = useRef(null);
 
@@ -1169,6 +1768,41 @@ export default function TistoryBlogAssistant() {
                 <MetaForm meta={meta} setMeta={setMeta} categories={categories} onCategoriesChange={setCategories} />
               </div>
 
+              {/* AI Content Generate Panel */}
+              <div style={sectionStyle}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <h2 style={{ ...sectionTitleStyle, margin: 0 }}>
+                    <span style={{ cursor: "pointer" }} onClick={() => setShowAIGenerate(s => !s)}>
+                      🤖 AI 콘텐츠 생성
+                    </span>
+                  </h2>
+                  <button onClick={() => setShowAIGenerate(s => !s)} style={{
+                    ...addBtnSmallStyle, fontSize: "12px",
+                    background: showAIGenerate ? "#e3f2fd" : "#e8eaf6",
+                    color: showAIGenerate ? "#0077b6" : "#3a86ff"
+                  }}>
+                    {showAIGenerate ? "패널 접기" : "참고자료로 글 생성"}
+                  </button>
+                </div>
+                {!showAIGenerate && (
+                  <p style={{ fontSize: "12px", color: "#999", margin: "8px 0 0" }}>
+                    PDF, Word, 웹페이지, JSON 등의 보조자료를 바탕으로 LLM이 블로그 콘텐츠를 생성합니다.
+                  </p>
+                )}
+                {showAIGenerate && (
+                  <div style={{ marginTop: "14px" }}>
+                    <AIGeneratePanel
+                      onInsertBlocks={(newBlocks) => {
+                        setBlocks(prev => [...prev, ...newBlocks]);
+                        setTimeout(() => blocksEndRef.current?.scrollIntoView({ behavior: "smooth" }), 100);
+                      }}
+                      llmProvider={llmProvider} setLlmProvider={setLlmProvider}
+                      apiKey={apiKey} setApiKey={setApiKey}
+                    />
+                  </div>
+                )}
+              </div>
+
               {/* Content Blocks */}
               <div style={sectionStyle}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" }}>
@@ -1241,7 +1875,11 @@ export default function TistoryBlogAssistant() {
               </div>
 
               {/* AI Review */}
-              <AIReviewPanel blocks={blocks} meta={meta} />
+              <AIReviewPanel
+                blocks={blocks} meta={meta}
+                llmProvider={llmProvider} setLlmProvider={setLlmProvider}
+                apiKey={apiKey} setApiKey={setApiKey}
+              />
             </div>
 
             {/* Right: Live Preview Pane */}
