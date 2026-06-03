@@ -46,6 +46,9 @@
 - [x] API key management — stored in localStorage with password-masked input, auto-validation before requests
 - [x] Dynamic category management — add, edit, remove categories with hierarchical parent/child support
 - [x] Category persistence — auto-saved to localStorage, reset-to-defaults option
+- [x] AI content generation from reference materials — upload PDF/Word/JSON/TXT or fetch web URLs, LLM generates blog content, parse markdown into editor blocks
+- [x] Markdown paste import — paste (Ctrl+V) or open a `.md` file to auto-convert into editor blocks
+- [x] Harden local Claude CLI proxy — retry transient Windows init failures (0xC0000142), `windowsHide`, `CLAUDE_CLI_PATH` override
 - [ ] Test generated HTML rendering across multiple Tistory skins
 - [ ] Ensure CSS in output doesn't conflict with common Tistory skin styles
 - [ ] Final UX review and bug fixes

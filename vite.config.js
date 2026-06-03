@@ -3,15 +3,91 @@ import react from "@vitejs/plugin-react";
 import { spawn } from "child_process";
 
 /**
+ * Windows NTSTATUS exit codes that indicate the child process failed to
+ * *initialize* (DLL load / desktop-heap / console allocation races) rather
+ * than to run. These are frequently transient — retrying the spawn usually
+ * succeeds. 0xC0000142 (STATUS_DLL_INIT_FAILED) is the one users hit when
+ * `claude --print` is launched from a non-interactive console session.
+ */
+const WIN_INIT_FAILURE_CODES = new Set([
+  3221225794, // 0xC0000142 STATUS_DLL_INIT_FAILED
+  3221225477, // 0xC0000005 STATUS_ACCESS_VIOLATION (occasionally transient at init)
+  3221226505, // 0xC0000409 STATUS_STACK_BUFFER_OVERRUN
+]);
+
+function describeClaudeExit(code, stderr) {
+  if (stderr) return stderr;
+  if (WIN_INIT_FAILURE_CODES.has(code)) {
+    return (
+      `claude CLI가 시작에 실패했습니다 (Windows 초기화 오류, exit ${code} / 0x${(code >>> 0).toString(16)}). ` +
+      `보통 일시적이라 다시 시도하면 해결되지만, 계속된다면: ` +
+      `① 새 터미널에서 'claude --print'가 동작하는지 확인하고, ` +
+      `② Claude CLI를 최신 버전으로 업데이트한 뒤, ` +
+      `③ 그래도 안 되면 CLAUDE_CLI_PATH 환경변수에 claude 실행 파일의 전체 경로를 지정하세요.`
+    );
+  }
+  return `claude exited with code ${code}`;
+}
+
+/**
+ * Spawn `claude --print`, feed the prompt over stdin, and resolve with the
+ * trimmed stdout. Retries automatically on transient Windows init failures.
+ * Honors the CLAUDE_CLI_PATH env override (full path to the claude binary).
+ */
+function runClaudeCli(prompt, attempt = 0) {
+  const MAX_ATTEMPTS = 3;
+  return new Promise((resolve) => {
+    const cliPath = process.env.CLAUDE_CLI_PATH;
+    // With an explicit path we can skip the shell entirely (more robust);
+    // otherwise rely on the shell to resolve `claude` (.cmd/.ps1) via PATH.
+    const command = cliPath || "claude";
+    const child = spawn(command, ["--print"], {
+      shell: !cliPath,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      timeout: 120_000,
+    });
+
+    let stdout = "";
+    let stderr = "";
+
+    child.stdout.on("data", (d) => (stdout += d));
+    child.stderr.on("data", (d) => (stderr += d));
+    // Ignore EPIPE if the child died before we finished writing the prompt.
+    child.stdin.on("error", () => {});
+
+    child.on("close", (code) => {
+      if (code === 0) {
+        resolve({ ok: true, text: stdout.trim() });
+        return;
+      }
+      if (WIN_INIT_FAILURE_CODES.has(code) && attempt < MAX_ATTEMPTS - 1) {
+        const backoff = 300 * (attempt + 1);
+        setTimeout(
+          () => runClaudeCli(prompt, attempt + 1).then(resolve),
+          backoff
+        );
+        return;
+      }
+      resolve({ ok: false, error: describeClaudeExit(code, stderr.trim()) });
+    });
+
+    child.on("error", (err) => {
+      resolve({ ok: false, error: `Failed to spawn claude CLI: ${err.message}` });
+    });
+
+    child.stdin.end(prompt);
+  });
+}
+
+/**
  * Vite plugin: local Claude CLI proxy for AI review.
  * Adds POST /api/review that pipes the prompt through `claude --print`,
  * consuming Claude MAX subscription tokens instead of external API credits.
  */
 function claudeCliProxy() {
-  return {
-    name: "claude-cli-proxy",
-    configureServer(server) {
-      server.middlewares.use("/api/review", (req, res) => {
+  const register = (server) => {
+    server.middlewares.use("/api/review", (req, res) => {
         if (req.method !== "POST") {
           res.writeHead(405, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "Method not allowed" }));
@@ -20,60 +96,37 @@ function claudeCliProxy() {
 
         let body = "";
         req.on("data", (chunk) => (body += chunk));
-        req.on("end", () => {
+        req.on("end", async () => {
+          let responded = false;
+          const respond = (status, json) => {
+            if (responded) return;
+            responded = true;
+            res.writeHead(status, { "Content-Type": "application/json" });
+            res.end(JSON.stringify(json));
+          };
           try {
             const { prompt } = JSON.parse(body);
             if (!prompt || typeof prompt !== "string") {
-              res.writeHead(400, { "Content-Type": "application/json" });
-              res.end(JSON.stringify({ error: "prompt is required" }));
+              respond(400, { error: "prompt is required" });
               return;
             }
 
-            const child = spawn("claude", ["--print"], {
-              shell: true,
-              stdio: ["pipe", "pipe", "pipe"],
-              timeout: 120_000,
-            });
-
-            let stdout = "";
-            let stderr = "";
-            let responded = false;
-
-            const respond = (status, json) => {
-              if (responded) return;
-              responded = true;
-              res.writeHead(status, { "Content-Type": "application/json" });
-              res.end(JSON.stringify(json));
-            };
-
-            child.stdout.on("data", (d) => (stdout += d));
-            child.stderr.on("data", (d) => (stderr += d));
-
-            child.on("close", (code) => {
-              if (code === 0) {
-                respond(200, { text: stdout.trim() });
-              } else {
-                respond(500, {
-                  error:
-                    stderr.trim() || `claude exited with code ${code}`,
-                });
-              }
-            });
-
-            child.on("error", (err) => {
-              respond(500, {
-                error: `Failed to spawn claude CLI: ${err.message}`,
-              });
-            });
-
-            child.stdin.end(prompt);
+            const result = await runClaudeCli(prompt);
+            if (result.ok) {
+              respond(200, { text: result.text });
+            } else {
+              respond(500, { error: result.error });
+            }
           } catch {
-            res.writeHead(400, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ error: "Invalid JSON body" }));
+            respond(400, { error: "Invalid JSON body" });
           }
         });
       });
-    },
+  };
+  return {
+    name: "claude-cli-proxy",
+    configureServer: register,
+    configurePreviewServer: register,
   };
 }
 
@@ -83,9 +136,7 @@ function claudeCliProxy() {
  * - POST /api/fetch-url     — fetches a web page and strips HTML to plain text
  */
 function fileExtractProxy() {
-  return {
-    name: "file-extract-proxy",
-    configureServer(server) {
+  const register = (server) => {
       // ── Extract text from uploaded file (base64-encoded in JSON body) ──
       server.middlewares.use("/api/extract-file", (req, res, next) => {
         if (req.method !== "POST") {
@@ -339,7 +390,11 @@ function fileExtractProxy() {
           }
         });
       });
-    },
+  };
+  return {
+    name: "file-extract-proxy",
+    configureServer: register,
+    configurePreviewServer: register,
   };
 }
 
