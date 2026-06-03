@@ -17,6 +17,11 @@
 | 2026-04-01 | 3 built-in starter templates | Tutorial, review/comparison, and code walkthrough templates included by default |
 | 2026-04-01 | Multi-LLM provider support for AI review | Users choose between OpenAI, Claude, Gemini; API key stored in localStorage (`tistory-blog-llm-settings`); each provider has its own request builder and response parser |
 | 2026-04-01 | Dynamic category management | Categories are user-editable and persisted in localStorage (`tistory-blog-categories`); supports hierarchical parent/child structure; replaces the old hardcoded `CATEGORIES` array |
+| 2026-04-04 | AI content generation from reference materials | Users can upload files (PDF via pdf-parse, DOCX via mammoth, TXT/JSON/CSV) or fetch web URLs; extracted text is sent as context to LLM with user instructions; LLM output is parsed from markdown into editor blocks via `parseMarkdownToBlocks()`; server endpoints added to vite.config.js (`/api/extract-file`, `/api/fetch-url`) |
+| 2026-04-04 | Server-side file extraction over client-side | PDF and DOCX require binary parsing libraries; server-side extraction via Vite dev server middleware avoids bundling heavy libraries into the client |
+| 2026-04-04 | URL fetch restricted to http/https | `/api/fetch-url` validates protocol to prevent SSRF with non-HTTP schemes; dev-only server so internal network risk is acceptable |
+| 2026-06-03 | Markdown paste import panel | New `MarkdownImportPanel` lets users paste (Ctrl+V) or open a `.md` file; text is auto-converted to editor blocks via the existing `parseMarkdownToBlocks()`; mirrors the HTML import panel's insert/replace UX |
+| 2026-06-03 | Harden `claude --print` spawn against Windows init failures | `/api/review` failed with exit `3221225794` (0xC0000142 STATUS_DLL_INIT_FAILED) in some Windows consoles; `runClaudeCli()` now sets `windowsHide`, auto-retries transient init-failure codes (up to 3×), guards stdin EPIPE, and supports a `CLAUDE_CLI_PATH` env override (spawns the binary directly, no shell) |
 
 ---
 
@@ -49,6 +54,8 @@
 ### Runtime
 
 - `react` — UI framework (useState, useCallback, useRef, useEffect, useMemo hooks)
+- `mammoth` — DOCX to plain text extraction (server-side, used by `/api/extract-file`)
+- `pdf-parse` — PDF to plain text extraction (server-side, used by `/api/extract-file`)
 
 ### Storage
 

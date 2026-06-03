@@ -8,6 +8,7 @@
 
 - Improve live preview and editing UX (drag-drop block reordering, inline editing, real-time preview sync)
 - Build a template & preset system (save/load reusable post structures and block presets)
+- AI-assisted content generation from reference materials (PDF, Word, web pages, JSON → LLM → editor blocks)
 
 ---
 
@@ -18,10 +19,11 @@
 Single-file React component (`tistory-blog-assistant.jsx`) that runs as a client-side editor. The component manages a list of typed content blocks (text, heading, code, figure, table, math, callout, kbd) and renders them into styled HTML output compatible with Tistory's skin system.
 
 Data flow:
-1. User composes content via block editor UI
-2. Blocks are stored as a React state array of typed objects
-3. `generateHTML()` converts blocks + metadata into a styled HTML string
-4. User copies the HTML and pastes it into Tistory's HTML editor
+1. User composes content via block editor UI — either manually or via AI content generation
+2. (AI path) User uploads reference materials (PDF, DOCX, JSON, TXT, web URL) → server extracts text → combined with user prompt → sent to LLM → markdown response parsed into editor blocks via `parseMarkdownToBlocks()`
+3. Blocks are stored as a React state array of typed objects
+4. `generateHTML()` converts blocks + metadata into a styled HTML string
+5. User copies the HTML and pastes it into Tistory's HTML editor
 
 ### Tech Stack
 
@@ -32,6 +34,8 @@ Data flow:
 | Target Platform | Tistory blog (HTML paste) |
 | Math Rendering | MathJax / KaTeX (LaTeX notation in output) |
 | Fonts | Pretendard, JetBrains Mono, D2Coding |
+| File Extraction | mammoth (DOCX), pdf-parse (PDF) — server-side via Vite middleware |
+| Dev Server | Vite with custom middleware plugins for Claude CLI proxy, file extraction, URL fetch |
 
 ---
 
@@ -56,6 +60,8 @@ Data flow:
 
 - Multi-LLM provider support (OpenAI / Claude / Gemini) with user-selectable provider and API key settings
 - Dynamic category management (add, edit, remove, hierarchical parent/child, localStorage persistence)
+- AI content generation from reference materials (upload files / fetch URLs → LLM generates markdown → parse into editor blocks)
+- Server-side file extraction endpoints (`/api/extract-file`, `/api/fetch-url`) via Vite dev server middleware
 - Cross-browser testing of generated HTML within Tistory skins
 - Keyboard shortcuts for common block operations
 - Mobile-responsive editor layout

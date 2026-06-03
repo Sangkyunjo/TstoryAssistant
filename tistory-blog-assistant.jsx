@@ -167,6 +167,28 @@ const LLM_PROVIDERS = {
   },
 };
 
+// Read a response as text and parse JSON, surfacing a helpful message when
+// the body is HTML (e.g. Vite's SPA fallback returning index.html when the
+// /api/* middleware isn't registered — happens if the app is served without
+// `npm run dev` / `npm run preview`, or via a plain static file server).
+async function parseJsonResponse(response, url) {
+  const raw = await response.text();
+  const trimmed = raw.trimStart();
+  if (trimmed.startsWith("<")) {
+    const isLocalProxy = typeof url === "string" && url.startsWith("/api/");
+    throw new Error(
+      isLocalProxy
+        ? "로컬 프록시 엔드포인트(`/api/*`)가 JSON 대신 HTML을 반환했습니다. `npm run dev`(또는 `npm run preview`)로 Vite 서버를 실행한 뒤 표시되는 주소(예: http://localhost:5173)로 접속해 주세요. index.html을 직접 열거나 일반 정적 서버로 열면 미들웨어가 동작하지 않습니다."
+        : `예상치 못한 HTML 응답 (status ${response.status}). URL과 네트워크 상태를 확인해 주세요.`
+    );
+  }
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new Error(`응답을 JSON으로 파싱할 수 없습니다 (status ${response.status}).`);
+  }
+}
+
 const LLM_SETTINGS_KEY = "tistory-blog-llm-settings";
 
 // ─── Shared LLM Settings Hook ───
@@ -259,9 +281,29 @@ const DEFAULT_BLOCK = (type) => {
     case "math": return { type, latex: "", display: "block" };
     case "callout": return { type, content: "", variant: "tip" };
     case "kbd": return { type, keys: "", description: "" };
+    case "tistoryImage": return { type, raw: "", caption: "", width: 0, height: 0, alignment: "alignCenter" };
     default: return { type: "text", content: "" };
   }
 };
+
+// ─── Tistory image placeholder ([##_Image|...|_##]) ───
+const TISTORY_IMG_RE = /\[##_Image\|[\s\S]+?_##\]/g;
+
+function tryParseTistoryImage(text) {
+  const trimmed = (text || "").trim();
+  const m = trimmed.match(/^\[##_Image\|([^|]*)\|([^|]*)\|([^|]*)\|(\{[\s\S]*\})_##\]$/);
+  if (!m) return null;
+  const metaJson = m[4];
+  let caption = "", width = 0, height = 0, alignment = "alignCenter";
+  try {
+    const meta = JSON.parse(metaJson);
+    caption = meta.caption || "";
+    width = Number(meta.originWidth) || 0;
+    height = Number(meta.originHeight) || 0;
+    alignment = meta.style || "alignCenter";
+  } catch { /* fall through with defaults */ }
+  return { type: "tistoryImage", raw: trimmed, caption, width, height, alignment };
+}
 
 // ─── Utility: Parse inline kbd syntax: `Ctrl+Shift+P` → <kbd> tags
 function parseKbd(text) {
@@ -276,12 +318,22 @@ function parseInlineCode(text) {
   return text.replace(/`([^`]+)`/g, '<code class="inline-code">$1</code>');
 }
 
-// ─── Utility: Process text with bold, italic, inline code
+// ─── Utility: Process text with bold, italic, inline code, links
 function processInlineMarkup(text) {
   let result = text;
   result = result.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
   result = result.replace(/\*(.+?)\*/g, '<i>$1</i>');
   result = result.replace(/`([^`]+)`/g, '<code class="inline-code">$1</code>');
+  // [text](url) → <a> — applied last so nested **/*/` inside the label are already converted.
+  result = result.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
+    if (!isSafeHref(url)) return label;
+    const safeUrl = url
+      .replace(/&/g, "&amp;")
+      .replace(/"/g, "&quot;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+    return `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+  });
   return result;
 }
 
@@ -396,6 +448,201 @@ function parseMarkdownToBlocks(markdown) {
   return blocks;
 }
 
+// ─── HTML → Blocks Parser (for importing manually written posts) ───
+function escapeBlockText(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function isSafeHref(url) {
+  if (!url) return false;
+  const trimmed = url.trim().toLowerCase();
+  if (/^(javascript|data|vbscript|file):/i.test(trimmed)) return false;
+  return true;
+}
+
+function htmlNodeToInlineMarkup(node) {
+  if (!node) return "";
+  if (node.nodeType === 3) return escapeBlockText(node.textContent || "");
+  if (node.nodeType !== 1) return "";
+  const tag = node.tagName.toLowerCase();
+  const inner = Array.from(node.childNodes).map(htmlNodeToInlineMarkup).join("");
+  switch (tag) {
+    case "b":
+    case "strong":
+      return `**${inner}**`;
+    case "i":
+    case "em":
+      return `*${inner}*`;
+    case "code":
+      return `\`${escapeBlockText(node.textContent || "")}\``;
+    case "kbd":
+      return `\`${escapeBlockText(node.textContent || "")}\``;
+    case "br":
+      return "\n";
+    case "a": {
+      const href = node.getAttribute("href") || "";
+      if (!inner) return "";
+      return isSafeHref(href) ? `[${inner}](${href})` : inner;
+    }
+    default:
+      return inner;
+  }
+}
+
+function pushHTMLBlock(el, blocks) {
+  if (!el || el.nodeType !== 1) return;
+  const tag = el.tagName.toLowerCase();
+
+  if (tag === "h1") { blocks.push({ type: "heading1", content: htmlNodeToInlineMarkup(el).trim() }); return; }
+  if (tag === "h2") { blocks.push({ type: "heading2", content: htmlNodeToInlineMarkup(el).trim() }); return; }
+  if (tag === "h3" || tag === "h4" || tag === "h5" || tag === "h6") {
+    blocks.push({ type: "heading3", content: htmlNodeToInlineMarkup(el).trim() });
+    return;
+  }
+
+  if (tag === "pre") {
+    const codeEl = el.querySelector("code");
+    const content = (codeEl || el).textContent || "";
+    const cls = `${codeEl?.className || ""} ${el.className || ""}`;
+    const m = cls.match(/(?:language-|lang-)([a-zA-Z0-9_+-]+)/);
+    const language = m ? m[1] : "python";
+    blocks.push({ type: "code", content: content.replace(/\n+$/, ""), language });
+    return;
+  }
+
+  if (tag === "figure") {
+    const img = el.querySelector("img");
+    if (img) {
+      const cap = el.querySelector("figcaption");
+      blocks.push({
+        type: "figure",
+        src: img.getAttribute("src") || "",
+        alt: img.getAttribute("alt") || "",
+        caption: cap ? cap.textContent.trim() : "",
+      });
+      return;
+    }
+  }
+
+  if (tag === "img") {
+    blocks.push({
+      type: "figure",
+      src: el.getAttribute("src") || "",
+      alt: el.getAttribute("alt") || "",
+      caption: "",
+    });
+    return;
+  }
+
+  if (tag === "table") {
+    const caption = el.querySelector("caption")?.textContent.trim() || "";
+    const thead = el.querySelector("thead");
+    let headers = [];
+    let rows = [];
+    if (thead) {
+      headers = Array.from(thead.querySelectorAll("th, td")).map(c => c.textContent.trim());
+      const tbody = el.querySelector("tbody") || el;
+      rows = Array.from(tbody.querySelectorAll("tr"))
+        .filter(tr => !thead.contains(tr))
+        .map(tr => Array.from(tr.querySelectorAll("th, td")).map(c => c.textContent.trim()));
+    } else {
+      const trs = Array.from(el.querySelectorAll("tr"));
+      if (trs.length > 0) {
+        const firstHasTh = !!trs[0].querySelector("th");
+        if (firstHasTh) {
+          headers = Array.from(trs[0].querySelectorAll("th, td")).map(c => c.textContent.trim());
+          rows = trs.slice(1).map(tr => Array.from(tr.querySelectorAll("th, td")).map(c => c.textContent.trim()));
+        } else {
+          headers = Array.from(trs[0].children).map((_, i) => `열${i + 1}`);
+          rows = trs.map(tr => Array.from(tr.querySelectorAll("th, td")).map(c => c.textContent.trim()));
+        }
+      }
+    }
+    if (headers.length > 0) {
+      if (rows.length === 0) rows = [headers.map(() => "")];
+      blocks.push({ type: "table", headers, rows, caption });
+    }
+    return;
+  }
+
+  if (tag === "blockquote" || (tag === "div" && /callout|note|tip|warning|danger|info/i.test(el.className))) {
+    const text = htmlNodeToInlineMarkup(el).trim();
+    const cls = el.className || "";
+    let variant = "info";
+    if (/tip/i.test(cls) || /(💡|팁)/.test(text) || /^tip/i.test(text)) variant = "tip";
+    else if (/warning/i.test(cls) || /(⚠️|주의|경고)/.test(text) || /^warning/i.test(text)) variant = "warning";
+    else if (/danger/i.test(cls) || /(🚨|위험)/.test(text) || /^danger/i.test(text)) variant = "danger";
+    const content = text.replace(/^[💡⚠️ℹ️🚨]\s*/, "").replace(/^\*\*(Tip|Warning|Info|Danger|팁|주의|경고|정보|참고)\*\*:?\s*/i, "");
+    blocks.push({ type: "callout", content, variant });
+    return;
+  }
+
+  if (tag === "ul" || tag === "ol") {
+    const items = Array.from(el.children).filter(c => c.tagName.toLowerCase() === "li");
+    const isOrdered = tag === "ol";
+    const lines = items.map((li, i) => {
+      const prefix = isOrdered ? `${i + 1}. ` : "- ";
+      return prefix + htmlNodeToInlineMarkup(li).trim();
+    });
+    if (lines.length) blocks.push({ type: "text", content: lines.join("\n") });
+    return;
+  }
+
+  if (tag === "p") {
+    const childImgs = el.querySelectorAll("img");
+    const textOnly = el.textContent.trim();
+    const tistoryImg = tryParseTistoryImage(textOnly);
+    if (tistoryImg) {
+      blocks.push(tistoryImg);
+      return;
+    }
+    if (childImgs.length === 1 && !textOnly) {
+      const img = childImgs[0];
+      blocks.push({
+        type: "figure",
+        src: img.getAttribute("src") || "",
+        alt: img.getAttribute("alt") || "",
+        caption: "",
+      });
+      return;
+    }
+    const content = htmlNodeToInlineMarkup(el).trim();
+    if (content) blocks.push({ type: "text", content });
+    return;
+  }
+
+  if (tag === "div" || tag === "section" || tag === "article" || tag === "main") {
+    const children = Array.from(el.children);
+    if (children.length > 0) {
+      for (const child of children) pushHTMLBlock(child, blocks);
+    } else {
+      const content = htmlNodeToInlineMarkup(el).trim();
+      if (content) blocks.push({ type: "text", content });
+    }
+    return;
+  }
+
+  if (tag === "hr" || tag === "style" || tag === "script") return;
+
+  const fallback = htmlNodeToInlineMarkup(el).trim();
+  if (fallback) blocks.push({ type: "text", content: fallback });
+}
+
+function parseHTMLToBlocks(html) {
+  const blocks = [];
+  if (!html || !html.trim()) return blocks;
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(html, "text/html");
+  doc.querySelectorAll("style, script").forEach(n => n.remove());
+  let root = doc.body;
+  const wrappers = root.querySelectorAll(".post-content, .entry-content, .tt_article_useless_p_margin, article");
+  for (const w of wrappers) {
+    if (w.children.length > 0) { root = w; break; }
+  }
+  for (const child of Array.from(root.children)) pushHTMLBlock(child, blocks);
+  return blocks;
+}
+
 // ─── HTML Generator ───
 function generateHTML(meta, blocks) {
   let figureCount = 0;
@@ -496,6 +743,8 @@ function generateHTML(meta, blocks) {
       case "kbd":
         const kbdHTML = block.keys.split("+").map(k => `<kbd>${k.trim()}</kbd>`).join(" + ");
         return `<div class="kbd-combo">${kbdHTML}<span class="kbd-desc"> — ${block.description}</span></div>`;
+      case "tistoryImage":
+        return block.raw ? `<p>${block.raw}</p>` : "";
       default:
         return "";
     }
@@ -736,8 +985,12 @@ function MetaForm({ meta, setMeta, categories, onCategoriesChange }) {
 }
 
 function BlockEditor({ block, index, onChange, onRemove, onMoveUp, onMoveDown, onDuplicate, totalBlocks, onDragStart, onDragOver, onDrop, isDragOver }) {
-  const update = (key, value) => {
-    onChange(index, { ...block, [key]: value });
+  const update = (keyOrPatch, value) => {
+    if (keyOrPatch !== null && typeof keyOrPatch === "object") {
+      onChange(index, { ...block, ...keyOrPatch });
+    } else {
+      onChange(index, { ...block, [keyOrPatch]: value });
+    }
   };
 
   const typeInfo = BLOCK_TYPES.find(b => b.type === block.type);
@@ -748,7 +1001,28 @@ function BlockEditor({ block, index, onChange, onRemove, onMoveUp, onMoveDown, o
       case "heading2":
       case "heading3":
         return (
-          <input style={inputStyle} placeholder={`${block.type === "heading1" ? "H1" : block.type === "heading2" ? "H2" : "H3"} 제목 입력...`} value={block.content} onChange={e => update("content", e.target.value)} />
+          <div style={{ display: "flex", gap: "8px", alignItems: "stretch" }}>
+            <select
+              value={block.type}
+              onChange={e => onChange(index, { ...block, type: e.target.value })}
+              style={{
+                ...inputStyle, width: "auto", flex: "0 0 auto",
+                cursor: "pointer", fontWeight: 700, color: "#1a1a2e",
+                background: "#f0f4ff", borderColor: "#c5cae9"
+              }}
+              title="제목 레벨 변경"
+            >
+              <option value="heading1">H1</option>
+              <option value="heading2">H2</option>
+              <option value="heading3">H3</option>
+            </select>
+            <input
+              style={{ ...inputStyle, flex: 1, fontWeight: block.type === "heading1" ? 800 : block.type === "heading2" ? 700 : 600, fontSize: block.type === "heading1" ? "16px" : "14px" }}
+              placeholder={`${block.type === "heading1" ? "H1" : block.type === "heading2" ? "H2" : "H3"} 제목 입력...`}
+              value={block.content}
+              onChange={e => update("content", e.target.value)}
+            />
+          </div>
         );
       case "link":
         return (
@@ -832,6 +1106,54 @@ function BlockEditor({ block, index, onChange, onRemove, onMoveUp, onMoveDown, o
             )}
           </div>
         );
+      case "tistoryImage":
+        return (
+          <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+            <div style={{
+              display: "flex", alignItems: "center", gap: "12px",
+              padding: "12px 14px", background: "#fff7ed",
+              border: "1px dashed #fcd9b6", borderRadius: "8px"
+            }}>
+              <span style={{ fontSize: "22px" }}>🖼</span>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontSize: "13px", fontWeight: 600, color: "#b45309" }}>
+                  Tistory 이미지 (원본 그대로 보존)
+                </div>
+                <div style={{ fontSize: "12px", color: "#666", marginTop: "2px" }}>
+                  {block.caption || "(캡션 없음)"}
+                  {block.width && block.height ? ` · ${block.width}×${block.height}` : ""}
+                  {block.alignment ? ` · ${block.alignment}` : ""}
+                </div>
+              </div>
+            </div>
+            <input
+              style={{ ...inputStyle, fontSize: "13px" }}
+              placeholder="캡션"
+              value={block.caption}
+              onChange={e => {
+                const newCaption = e.target.value;
+                let newRaw = block.raw || "";
+                const m = newRaw.match(/^(\[##_Image\|[^|]*\|[^|]*\|[^|]*\|)(\{[\s\S]*\})(_##\])$/);
+                if (m) {
+                  try {
+                    const meta = JSON.parse(m[2]);
+                    meta.caption = newCaption;
+                    newRaw = m[1] + JSON.stringify(meta) + m[3];
+                  } catch { /* keep raw unchanged */ }
+                }
+                onChange(index, { ...block, caption: newCaption, raw: newRaw });
+              }}
+            />
+            <details style={{ fontSize: "12px", color: "#666" }}>
+              <summary style={{ cursor: "pointer", color: "#888" }}>원본 자리표시자 보기 / 편집</summary>
+              <textarea
+                style={{ ...textareaStyle, fontFamily: "'JetBrains Mono', 'D2Coding', monospace", fontSize: "11px", marginTop: "6px", minHeight: "80px" }}
+                value={block.raw}
+                onChange={e => update("raw", e.target.value)}
+              />
+            </details>
+          </div>
+        );
       default: return null;
     }
   };
@@ -866,19 +1188,71 @@ function BlockEditor({ block, index, onChange, onRemove, onMoveUp, onMoveDown, o
 }
 
 function TableEditor({ block, update }) {
+  const [showPaste, setShowPaste] = useState(false);
+  const [firstRowAsHeader, setFirstRowAsHeader] = useState(true);
+  const [pasteError, setPasteError] = useState("");
+
   const addColumn = () => {
-    update("headers", [...block.headers, `열${block.headers.length + 1}`]);
-    update("rows", block.rows.map(r => [...r, ""]));
+    update({
+      headers: [...block.headers, `열${block.headers.length + 1}`],
+      rows: block.rows.map(r => [...r, ""]),
+    });
   };
   const removeColumn = (ci) => {
     if (block.headers.length <= 1) return;
-    update("headers", block.headers.filter((_, i) => i !== ci));
-    update("rows", block.rows.map(r => r.filter((_, i) => i !== ci)));
+    update({
+      headers: block.headers.filter((_, i) => i !== ci),
+      rows: block.rows.map(r => r.filter((_, i) => i !== ci)),
+    });
   };
   const addRow = () => update("rows", [...block.rows, block.headers.map(() => "")]);
   const removeRow = (ri) => {
     if (block.rows.length <= 1) return;
     update("rows", block.rows.filter((_, i) => i !== ri));
+  };
+
+  const parseExcel = (text) => {
+    const lines = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+    while (lines.length && lines[lines.length - 1] === "") lines.pop();
+    if (!lines.length) return null;
+    const matrix = lines.map(l => l.split("\t"));
+    const maxCols = Math.max(...matrix.map(r => r.length));
+    if (maxCols < 1) return null;
+    const padded = matrix.map(r => {
+      const out = [...r];
+      while (out.length < maxCols) out.push("");
+      return out;
+    });
+    if (firstRowAsHeader) {
+      const headers = padded[0].map((h, i) => (h.trim() || `열${i + 1}`));
+      const rows = padded.slice(1);
+      return { headers, rows: rows.length ? rows : [headers.map(() => "")] };
+    }
+    const headers = padded[0].map((_, i) => `열${i + 1}`);
+    return { headers, rows: padded };
+  };
+
+  const applyExcelText = (text) => {
+    if (!text || !text.trim()) {
+      setPasteError("클립보드에 데이터가 없습니다.");
+      return false;
+    }
+    const parsed = parseExcel(text);
+    if (!parsed) {
+      setPasteError("표 데이터를 인식하지 못했습니다.");
+      return false;
+    }
+    update({ headers: parsed.headers, rows: parsed.rows });
+    setPasteError("");
+    setShowPaste(false);
+    return true;
+  };
+
+  const handleExcelPaste = (e) => {
+    const text = e.clipboardData?.getData("text/plain") || "";
+    if (!text) return;
+    e.preventDefault();
+    applyExcelText(text);
   };
 
   return (
@@ -913,10 +1287,44 @@ function TableEditor({ block, update }) {
           </tbody>
         </table>
       </div>
-      <div style={{ display: "flex", gap: "8px" }}>
+      <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
         <button onClick={addColumn} style={addBtnSmallStyle}>+ 열 추가</button>
         <button onClick={addRow} style={addBtnSmallStyle}>+ 행 추가</button>
+        <button
+          onClick={() => { setShowPaste(s => !s); setPasteError(""); }}
+          style={{ ...addBtnSmallStyle, background: showPaste ? "#3a86ff" : "#5e72e4", color: "#fff", border: "none" }}
+          title="엑셀이나 스프레드시트에서 복사한 셀(Ctrl+C)을 그대로 붙여넣어 표를 채웁니다"
+        >
+          📋 엑셀에서 붙여넣기
+        </button>
       </div>
+      {showPaste && (
+        <div style={{ background: "#f8f9ff", border: "1px solid #c5cae9", borderRadius: "8px", padding: "10px", display: "flex", flexDirection: "column", gap: "8px" }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "8px" }}>
+            <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "13px", color: "#333" }}>
+              <input
+                type="checkbox"
+                checked={firstRowAsHeader}
+                onChange={e => setFirstRowAsHeader(e.target.checked)}
+              />
+              첫 행을 헤더로 사용
+            </label>
+            <span style={{ fontSize: "12px", color: "#666" }}>아래 영역을 클릭한 뒤 <b>Ctrl+V</b>로 붙여넣으세요</span>
+          </div>
+          <textarea
+            autoFocus
+            onPaste={handleExcelPaste}
+            onChange={e => { /* placeholder for manual TSV entry */ }}
+            value=""
+            placeholder={"여기에 엑셀 셀을 붙여넣으세요. 예:\n이름\t나이\t직업\n홍길동\t30\t개발자\n김철수\t25\t디자이너"}
+            style={{ ...textareaStyle, minHeight: "90px", fontFamily: "monospace", fontSize: "12px" }}
+          />
+          {pasteError && <div style={{ color: "#e53935", fontSize: "12px" }}>{pasteError}</div>}
+          <div style={{ fontSize: "11px", color: "#888" }}>
+            ※ 탭으로 구분된 데이터(TSV)를 인식합니다. 빈 행은 무시됩니다. 기존 표는 덮어쓰여집니다.
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -974,7 +1382,7 @@ ${contentSummary}
     try {
       const { url, options } = provider.buildRequest(apiKey, prompt);
       const response = await fetch(url, options);
-      const data = await response.json();
+      const data = await parseJsonResponse(response, url);
       const text = provider.parseResponse(data);
       if (text) {
         setReview(text);
@@ -1233,16 +1641,7 @@ ${prompt || "참고자료를 바탕으로 블로그 포스트를 작성해주세
       }
 
       const response = await fetch(url, options);
-      const contentType = response.headers.get("content-type") || "";
-      if (!contentType.includes("application/json")) {
-        const isLocalProxy = url.startsWith("/api/");
-        throw new Error(
-          isLocalProxy
-            ? "로컬 프록시 엔드포인트가 응답하지 않습니다. `npm run dev`로 Vite 개발 서버를 실행한 뒤 표시되는 주소(예: http://localhost:5173)로 접속해 주세요. index.html을 직접 열면 /api/* 미들웨어가 동작하지 않습니다."
-            : `예상치 못한 응답 형식 (${contentType || "unknown"}, status ${response.status}).`
-        );
-      }
-      const data = await response.json();
+      const data = await parseJsonResponse(response, url);
       const text = provider.parseResponse(data);
       if (text) {
         setResult(text);
@@ -1419,6 +1818,292 @@ ${prompt || "참고자료를 바탕으로 블로그 포스트를 작성해주세
   );
 }
 
+// ─── HTML Import Panel ───
+function summarizeImportedBlock(b) {
+  switch (b.type) {
+    case "text":
+    case "heading1":
+    case "heading2":
+    case "heading3": {
+      const c = (b.content || "").replace(/\s+/g, " ");
+      return c.length > 60 ? c.slice(0, 60) + "…" : c;
+    }
+    case "code":
+      return `[${b.language}] ${(b.content || "").slice(0, 40).replace(/\n/g, " ⏎ ")}…`;
+    case "figure":
+      return b.src ? (b.src.length > 60 ? b.src.slice(0, 60) + "…" : b.src) : "(이미지 src 없음)";
+    case "table":
+      return `${b.headers?.length || 0}열 × ${(b.rows?.length || 0) + 1}행${b.caption ? ` — ${b.caption}` : ""}`;
+    case "callout": {
+      const c = (b.content || "").slice(0, 40);
+      return `[${b.variant}] ${c}`;
+    }
+    case "math":
+      return (b.latex || "").slice(0, 50);
+    case "kbd":
+      return b.keys || "";
+    case "link":
+      return b.url || "";
+    default:
+      return "";
+  }
+}
+
+function HTMLImportPanel({ onInsertBlocks, onReplaceBlocks }) {
+  const [html, setHtml] = useState("");
+  const [previewBlocks, setPreviewBlocks] = useState(null);
+  const [error, setError] = useState("");
+  const fileInputRef = useRef(null);
+
+  const handleParse = () => {
+    setError("");
+    try {
+      const parsed = parseHTMLToBlocks(html);
+      if (!parsed.length) {
+        setError("HTML에서 블록을 추출하지 못했습니다. 본문 HTML(또는 .post-content 영역)이 맞는지 확인해주세요.");
+        setPreviewBlocks(null);
+        return;
+      }
+      setPreviewBlocks(parsed);
+    } catch (err) {
+      setError(`파싱 실패: ${err.message}`);
+      setPreviewBlocks(null);
+    }
+  };
+
+  const handleInsert = () => {
+    if (previewBlocks?.length) {
+      onInsertBlocks(previewBlocks);
+      setHtml("");
+      setPreviewBlocks(null);
+    }
+  };
+
+  const handleReplace = () => {
+    if (previewBlocks?.length) {
+      onReplaceBlocks(previewBlocks);
+      setHtml("");
+      setPreviewBlocks(null);
+    }
+  };
+
+  const handleFile = (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    if (file.size > 10 * 1024 * 1024) {
+      setError("파일이 너무 큽니다 (최대 10MB).");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = (ev) => { setError(""); setHtml(String(ev.target.result || "")); };
+    reader.onerror = () => setError(`파일 읽기 실패: ${reader.error?.message || "알 수 없는 오류"}`);
+    reader.readAsText(file);
+  };
+
+  return (
+    <div style={{ background: "#fff7ed", border: "1px solid #fcd9b6", borderRadius: "10px", padding: "20px" }}>
+      <div style={{ marginBottom: "12px" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "6px" }}>
+          <div style={{ fontSize: "12px", fontWeight: 600, color: "#555" }}>기존 블로그 HTML 붙여넣기</div>
+          <button onClick={() => fileInputRef.current?.click()} style={{ ...addBtnSmallStyle, background: "#ffedd5", color: "#b45309" }}>
+            📂 .html 파일 열기
+          </button>
+          <input ref={fileInputRef} type="file" accept=".html,.htm,.txt" onChange={handleFile} style={{ display: "none" }} />
+        </div>
+        <textarea
+          style={{ ...textareaStyle, minHeight: "180px", fontSize: "12px", fontFamily: "'JetBrains Mono', 'D2Coding', monospace" }}
+          placeholder={'<h2>제목</h2>\n<p>본문 내용...</p>\n<pre><code class="language-python">print("hi")</code></pre>'}
+          value={html}
+          onChange={e => setHtml(e.target.value)}
+        />
+      </div>
+
+      <div style={{ display: "flex", gap: "8px", marginBottom: "12px", flexWrap: "wrap" }}>
+        <button onClick={handleParse} disabled={!html.trim()} style={{
+          background: html.trim() ? "linear-gradient(135deg, #f59e0b, #d97706)" : "#ccc",
+          color: "#fff", border: "none", borderRadius: "8px", padding: "10px 24px",
+          cursor: html.trim() ? "pointer" : "not-allowed", fontWeight: 600, fontSize: "13px"
+        }}>
+          블록으로 변환
+        </button>
+        {previewBlocks?.length > 0 && (
+          <>
+            <button onClick={handleInsert} style={{
+              background: "linear-gradient(135deg, #3a86ff, #7b2ff7)", color: "#fff",
+              border: "none", borderRadius: "8px", padding: "10px 18px",
+              cursor: "pointer", fontWeight: 600, fontSize: "13px"
+            }}>
+              끝에 추가 ({previewBlocks.length}개)
+            </button>
+            <button onClick={handleReplace} style={{
+              background: "#fff", color: "#b45309", border: "1px solid #fcd9b6",
+              borderRadius: "8px", padding: "10px 18px", cursor: "pointer", fontWeight: 600, fontSize: "13px"
+            }}>
+              현재 블록 교체
+            </button>
+          </>
+        )}
+      </div>
+
+      {error && (
+        <div style={{ color: "#e53935", fontSize: "13px", padding: "8px", background: "#fce4ec", borderRadius: "6px", marginBottom: "10px" }}>
+          {error}
+        </div>
+      )}
+
+      {previewBlocks?.length > 0 && (
+        <div style={{ background: "#fff", borderRadius: "8px", border: "1px solid #e0e0e0", padding: "12px", maxHeight: "260px", overflowY: "auto" }}>
+          <div style={{ fontSize: "12px", fontWeight: 600, color: "#555", marginBottom: "8px" }}>
+            변환 미리보기 ({previewBlocks.length}개 블록)
+          </div>
+          <ol style={{ margin: 0, paddingLeft: "20px", fontSize: "12px", color: "#333", lineHeight: 1.7 }}>
+            {previewBlocks.map((b, i) => (
+              <li key={i} style={{ marginBottom: "4px" }}>
+                <code style={{ background: "#e8eaf6", color: "#3a86ff", padding: "1px 6px", borderRadius: "4px", fontSize: "11px", marginRight: "6px" }}>
+                  {b.type}
+                </code>
+                <span style={{ color: "#666" }}>{summarizeImportedBlock(b)}</span>
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
+
+      {!previewBlocks && !error && (
+        <p style={{ fontSize: "12px", color: "#999", margin: 0 }}>
+          이전에 작성한 글의 HTML을 붙여넣으면 현재 양식의 블록 구조(제목/본문/코드/표/이미지/콜아웃 등)로 변환됩니다.
+          변환 후 "끝에 추가" 또는 "현재 블록 교체"로 편집기에 반영하세요.
+        </p>
+      )}
+    </div>
+  );
+}
+
+// ─── Markdown Import Panel (paste Markdown → editor blocks) ───
+function MarkdownImportPanel({ onInsertBlocks, onReplaceBlocks }) {
+  const [markdown, setMarkdown] = useState("");
+  const [previewBlocks, setPreviewBlocks] = useState(null);
+  const [error, setError] = useState("");
+  const fileInputRef = useRef(null);
+
+  // Auto-convert as the user pastes/types so blocks appear instantly.
+  const convert = (text) => {
+    setMarkdown(text);
+    setError("");
+    if (!text.trim()) { setPreviewBlocks(null); return; }
+    try {
+      const parsed = parseMarkdownToBlocks(text);
+      setPreviewBlocks(parsed.length ? parsed : null);
+      if (!parsed.length) setError("마크다운에서 블록을 추출하지 못했습니다.");
+    } catch (err) {
+      setError(`파싱 실패: ${err.message}`);
+      setPreviewBlocks(null);
+    }
+  };
+
+  const handleInsert = () => {
+    if (previewBlocks?.length) {
+      onInsertBlocks(previewBlocks);
+      setMarkdown("");
+      setPreviewBlocks(null);
+    }
+  };
+
+  const handleReplace = () => {
+    if (previewBlocks?.length) {
+      onReplaceBlocks(previewBlocks);
+      setMarkdown("");
+      setPreviewBlocks(null);
+    }
+  };
+
+  const handleFile = (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    if (file.size > 10 * 1024 * 1024) {
+      setError("파일이 너무 큽니다 (최대 10MB).");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = (ev) => convert(String(ev.target.result || ""));
+    reader.onerror = () => setError(`파일 읽기 실패: ${reader.error?.message || "알 수 없는 오류"}`);
+    reader.readAsText(file);
+  };
+
+  return (
+    <div style={{ background: "#eef7f0", border: "1px solid #c8e6cf", borderRadius: "10px", padding: "20px" }}>
+      <div style={{ marginBottom: "12px" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "6px" }}>
+          <div style={{ fontSize: "12px", fontWeight: 600, color: "#555" }}>마크다운 붙여넣기 (Ctrl+V)</div>
+          <button onClick={() => fileInputRef.current?.click()} style={{ ...addBtnSmallStyle, background: "#d6f0dd", color: "#15803d" }}>
+            📂 .md 파일 열기
+          </button>
+          <input ref={fileInputRef} type="file" accept=".md,.markdown,.txt" onChange={handleFile} style={{ display: "none" }} />
+        </div>
+        <textarea
+          style={{ ...textareaStyle, minHeight: "180px", fontSize: "12px", fontFamily: "'JetBrains Mono', 'D2Coding', monospace" }}
+          placeholder={'# 제목\n\n본문 내용을 여기에 붙여넣으세요.\n\n## 소제목\n\n```python\nprint("hi")\n```\n\n> 💡 팁: 표, 수식($$), 콜아웃도 변환됩니다.'}
+          value={markdown}
+          onChange={e => convert(e.target.value)}
+        />
+      </div>
+
+      <div style={{ display: "flex", gap: "8px", marginBottom: "12px", flexWrap: "wrap" }}>
+        {previewBlocks?.length > 0 && (
+          <>
+            <button onClick={handleInsert} style={{
+              background: "linear-gradient(135deg, #3a86ff, #7b2ff7)", color: "#fff",
+              border: "none", borderRadius: "8px", padding: "10px 18px",
+              cursor: "pointer", fontWeight: 600, fontSize: "13px"
+            }}>
+              끝에 추가 ({previewBlocks.length}개)
+            </button>
+            <button onClick={handleReplace} style={{
+              background: "#fff", color: "#15803d", border: "1px solid #c8e6cf",
+              borderRadius: "8px", padding: "10px 18px", cursor: "pointer", fontWeight: 600, fontSize: "13px"
+            }}>
+              현재 블록 교체
+            </button>
+          </>
+        )}
+      </div>
+
+      {error && (
+        <div style={{ color: "#e53935", fontSize: "13px", padding: "8px", background: "#fce4ec", borderRadius: "6px", marginBottom: "10px" }}>
+          {error}
+        </div>
+      )}
+
+      {previewBlocks?.length > 0 && (
+        <div style={{ background: "#fff", borderRadius: "8px", border: "1px solid #e0e0e0", padding: "12px", maxHeight: "260px", overflowY: "auto" }}>
+          <div style={{ fontSize: "12px", fontWeight: 600, color: "#555", marginBottom: "8px" }}>
+            변환 미리보기 ({previewBlocks.length}개 블록)
+          </div>
+          <ol style={{ margin: 0, paddingLeft: "20px", fontSize: "12px", color: "#333", lineHeight: 1.7 }}>
+            {previewBlocks.map((b, i) => (
+              <li key={i} style={{ marginBottom: "4px" }}>
+                <code style={{ background: "#e8eaf6", color: "#3a86ff", padding: "1px 6px", borderRadius: "4px", fontSize: "11px", marginRight: "6px" }}>
+                  {b.type}
+                </code>
+                <span style={{ color: "#666" }}>{summarizeImportedBlock(b)}</span>
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
+
+      {!previewBlocks && !error && (
+        <p style={{ fontSize: "12px", color: "#999", margin: 0 }}>
+          다른 곳에서 복사한 마크다운(.md) 텍스트를 붙여넣으면 제목/본문/코드/표/수식/콜아웃 블록으로 자동 변환됩니다.
+          변환 후 "끝에 추가" 또는 "현재 블록 교체"로 편집기에 반영하세요.
+        </p>
+      )}
+    </div>
+  );
+}
+
 // ─── Template Storage ───
 const TEMPLATE_STORAGE_KEY = "tistory-blog-templates";
 
@@ -1529,6 +2214,8 @@ export default function TistoryBlogAssistant() {
   const [copied, setCopied] = useState(false);
   const [showPreviewPane, setShowPreviewPane] = useState(true);
   const [showAIGenerate, setShowAIGenerate] = useState(false);
+  const [showHTMLImport, setShowHTMLImport] = useState(false);
+  const [showMarkdownImport, setShowMarkdownImport] = useState(false);
   const htmlOutputRef = useRef(null);
   const blocksEndRef = useRef(null);
 
@@ -1625,6 +2312,18 @@ export default function TistoryBlogAssistant() {
     a.download = `${meta.title || "post"}.json`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const resetAll = () => {
+    const hasContent = blocks.length > 0 || meta.title || meta.tocLink || meta.prevTitle || meta.nextTitle;
+    if (hasContent && !window.confirm("현재 작성된 모든 블록과 메타 정보가 삭제됩니다. 계속하시겠습니까?\n\n(실행 취소(Ctrl+Z)로 되돌릴 수 있습니다)")) {
+      return;
+    }
+    setBlocks([]);
+    setMeta({
+      title: "", category: "프로그래밍/Python 관련 정보",
+      tocLink: "", prevTitle: "", prevLink: "", nextTitle: "", nextLink: ""
+    });
   };
 
   const importJSON = (e) => {
@@ -1729,6 +2428,14 @@ export default function TistoryBlogAssistant() {
               <input type="file" accept=".json" onChange={importJSON} style={{ display: "none" }} />
             </label>
             <button onClick={exportJSON} style={toolbarBtnStyle}>💾 저장</button>
+            <span style={{ width: "1px", height: "20px", background: "rgba(255,255,255,0.2)" }} />
+            <button
+              onClick={resetAll}
+              style={{ ...toolbarBtnStyle, background: "rgba(229,57,53,0.18)", borderColor: "rgba(229,57,53,0.45)", color: "#ff8a80" }}
+              title="모든 블록과 메타 정보를 초기화 (Ctrl+Z로 복구 가능)"
+            >
+              🗑 초기화
+            </button>
           </div>
         </div>
       </div>
@@ -1798,6 +2505,80 @@ export default function TistoryBlogAssistant() {
                       }}
                       llmProvider={llmProvider} setLlmProvider={setLlmProvider}
                       apiKey={apiKey} setApiKey={setApiKey}
+                    />
+                  </div>
+                )}
+              </div>
+
+              {/* HTML Import Panel */}
+              <div style={sectionStyle}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <h2 style={{ ...sectionTitleStyle, margin: 0 }}>
+                    <span style={{ cursor: "pointer" }} onClick={() => setShowHTMLImport(s => !s)}>
+                      📥 기존 HTML 가져오기
+                    </span>
+                  </h2>
+                  <button onClick={() => setShowHTMLImport(s => !s)} style={{
+                    ...addBtnSmallStyle, fontSize: "12px",
+                    background: showHTMLImport ? "#ffedd5" : "#fff7ed",
+                    color: showHTMLImport ? "#b45309" : "#d97706"
+                  }}>
+                    {showHTMLImport ? "패널 접기" : "HTML 붙여넣기"}
+                  </button>
+                </div>
+                {!showHTMLImport && (
+                  <p style={{ fontSize: "12px", color: "#999", margin: "8px 0 0" }}>
+                    이전에 수동으로 작성한 블로그의 HTML을 붙여넣어 현재 양식의 블록 구조로 변환합니다.
+                  </p>
+                )}
+                {showHTMLImport && (
+                  <div style={{ marginTop: "14px" }}>
+                    <HTMLImportPanel
+                      onInsertBlocks={(newBlocks) => {
+                        setBlocks(prev => [...prev, ...newBlocks]);
+                        setTimeout(() => blocksEndRef.current?.scrollIntoView({ behavior: "smooth" }), 100);
+                      }}
+                      onReplaceBlocks={(newBlocks) => {
+                        setBlocks(newBlocks);
+                        setTimeout(() => blocksEndRef.current?.scrollIntoView({ behavior: "smooth" }), 100);
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
+
+              {/* Markdown Import Panel */}
+              <div style={sectionStyle}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <h2 style={{ ...sectionTitleStyle, margin: 0 }}>
+                    <span style={{ cursor: "pointer" }} onClick={() => setShowMarkdownImport(s => !s)}>
+                      📝 마크다운 가져오기
+                    </span>
+                  </h2>
+                  <button onClick={() => setShowMarkdownImport(s => !s)} style={{
+                    ...addBtnSmallStyle, fontSize: "12px",
+                    background: showMarkdownImport ? "#d6f0dd" : "#eef7f0",
+                    color: showMarkdownImport ? "#15803d" : "#16a34a"
+                  }}>
+                    {showMarkdownImport ? "패널 접기" : "마크다운 붙여넣기"}
+                  </button>
+                </div>
+                {!showMarkdownImport && (
+                  <p style={{ fontSize: "12px", color: "#999", margin: "8px 0 0" }}>
+                    복사한 마크다운(.md) 텍스트를 붙여넣으면 블로그 블록 구조로 자동 변환됩니다.
+                  </p>
+                )}
+                {showMarkdownImport && (
+                  <div style={{ marginTop: "14px" }}>
+                    <MarkdownImportPanel
+                      onInsertBlocks={(newBlocks) => {
+                        setBlocks(prev => [...prev, ...newBlocks]);
+                        setTimeout(() => blocksEndRef.current?.scrollIntoView({ behavior: "smooth" }), 100);
+                      }}
+                      onReplaceBlocks={(newBlocks) => {
+                        setBlocks(newBlocks);
+                        setTimeout(() => blocksEndRef.current?.scrollIntoView({ behavior: "smooth" }), 100);
+                      }}
                     />
                   </div>
                 )}
